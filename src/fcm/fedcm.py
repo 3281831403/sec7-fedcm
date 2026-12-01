@@ -56,12 +56,14 @@ def _norm_origin(value):
     number = int(port)
     if not 0 < number < 65536:
         raise ValueError("invalid origin")
+    if number == 443:
+        return "https://" + host
     return "https://" + host + ":" + str(number)
 
 
 def _check_id(value):
-    text = str(value).strip()
-    if len(text) != 16 or any(ch not in _ID_CHARS for ch in text.lower()):
+    text = str(value).strip().lower()
+    if len(text) != 16 or any(ch not in _ID_CHARS for ch in text):
         raise ValueError("invalid client")
     return text
 
@@ -87,6 +89,9 @@ def parse_provider(raw):
         if field not in PROVIDER_PARAMS:
             warnings.append("unknown:" + field)
             continue
+        if field in seen:
+            warnings.append("duplicate:" + field)
+            continue
         seen[field] = value.strip()
     clients = []
     if "clients" in seen:
@@ -98,14 +103,15 @@ def parse_provider(raw):
                 raise ValueError("invalid provider")
             if host not in clients:
                 clients.append(host)
-    else:
-        warnings.append("clients-missing")
     modes = []
     if "modes" in seen:
         for item in seen["modes"].split("+"):
             item = item.strip().lower()
-            if item not in modes:
-                modes.append(item)
+            if item in MODES:
+                if item not in modes:
+                    modes.append(item)
+            else:
+                warnings.append("mode-invalid")
     if not modes:
         modes = ["passive"]
     return {
@@ -210,10 +216,28 @@ def begin(state, provider, client, mode, now):
     if mode not in stored["modes"]:
         return {"state": _copy(state), "codes": ["mode-not-allowed"], "request": ""}
     waiting = [key for key in state["pending"] if state["pending"][key]["status"] == "pending"]
-    if len(waiting) > MAX_PENDING:
+    if len(waiting) >= MAX_PENDING:
         return {"state": _copy(state), "codes": ["too-many-requests"], "request": ""}
+    sequence = sum(
+        1
+        for row in state["pending"].values()
+        if row["provider"] == prov["origin"]
+        and row["client"] == cli["origin"]
+        and row["client_id"] == cli["id"]
+        and row["issued_at"] == now
+    )
     digest = hashlib.sha256(
-        (prov["origin"] + "|" + cli["origin"] + "|" + cli["id"]).encode("utf-8")
+        (
+            prov["origin"]
+            + "|"
+            + cli["origin"]
+            + "|"
+            + cli["id"]
+            + "|"
+            + str(now)
+            + "|"
+            + str(sequence)
+        ).encode("utf-8")
     ).hexdigest()
     request_id = digest[:16]
     new = _copy(state)
@@ -223,6 +247,7 @@ def begin(state, provider, client, mode, now):
         "client_id": cli["id"],
         "mode": mode,
         "status": "pending",
+        "issued_at": now,
         "expires_at": now + REQUEST_TTL,
         "account": "",
     }
@@ -239,12 +264,12 @@ def select(state, request_id, account_id, now):
         return {"state": _copy(state), "codes": ["unknown-request"]}
     if request["status"] == "asserted":
         return {"state": _copy(state), "codes": ["already-asserted"]}
-    if request["status"] == "selected":
-        return {"state": _copy(state), "codes": ["already-selected"]}
-    if request["status"] == "expired" or request["expires_at"] <= now:
+    if request["status"] == "expired" or _is_stale(request["expires_at"], now):
         new = _copy(state)
         new["pending"][request_id]["status"] = "expired"
         return {"state": new, "codes": ["request-expired"]}
+    if request["status"] == "selected":
+        return {"state": _copy(state), "codes": ["already-selected"]}
     provider = state["providers"].get(request["provider"])
     account = None if provider is None else provider["accounts"].get(account_id)
     if account is None:
@@ -265,10 +290,14 @@ def confirm(state, request_id, now):
     request = state["pending"].get(request_id)
     if request is None:
         return {"state": _copy(state), "codes": ["unknown-request"], "token": None}
+    if request["status"] == "asserted":
+        return {"state": _copy(state), "codes": ["already-asserted"], "token": None}
     if request["status"] == "expired" or _is_stale(request["expires_at"], now):
         new = _copy(state)
         new["pending"][request_id]["status"] = "expired"
         return {"state": new, "codes": ["request-expired"], "token": None}
+    if request["status"] != "selected":
+        return {"state": _copy(state), "codes": ["select-required"], "token": None}
     new = _copy(state)
     entry = new["pending"][request_id]
     entry["status"] = "asserted"
@@ -293,7 +322,7 @@ def disconnect(state, provider_origin, account_id):
     if account_id not in provider["accounts"]:
         return {"state": _copy(state), "codes": ["unknown-account"]}
     new = _copy(state)
-    del new["providers"][provider_origin]["accounts"][account_id]
+    new["providers"][provider_origin]["accounts"][account_id]["connected"] = False
     return {"state": new, "codes": []}
 
 
